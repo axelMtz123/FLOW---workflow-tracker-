@@ -1,0 +1,809 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>FLOW — Workflow Tracker</title>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:ital,wght@0,300;0,400;0,500;1,300&family=Syne:wght@700;800;900&display=swap" rel="stylesheet"/>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --bg:        #080808;
+      --surface:   #0f0f0f;
+      --surface2:  #141414;
+      --border:    #1e1e1e;
+      --border2:   #262626;
+      --text:      #e0dbd2;
+      --dim:       #3a3a3a;
+      --dim2:      #555;
+      --accent:    #c8f060;
+      --accent-bg: #0d1608;
+      --accent-bd: #1e3010;
+      --blue:      #6090f0;
+      --radius:    10px;
+      --radius-sm: 7px;
+    }
+
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: 'DM Mono', monospace;
+      font-size: 13px;
+      line-height: 1.5;
+      min-height: 100vh;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    ::-webkit-scrollbar { width: 2px; }
+    ::-webkit-scrollbar-thumb { background: #222; border-radius: 2px; }
+
+    button {
+      cursor: pointer;
+      border: none;
+      outline: none;
+      font-family: 'DM Mono', monospace;
+      font-size: 11px;
+      letter-spacing: 1.5px;
+      text-transform: uppercase;
+      transition: opacity 0.1s, transform 0.1s, background 0.15s;
+    }
+    button:hover  { opacity: 0.8; }
+    button:active { transform: scale(0.97); }
+
+    input, textarea {
+      font-family: 'DM Mono', monospace;
+      font-size: 12px;
+    }
+    input:focus, textarea:focus { outline: none; }
+
+    /* ── animations ── */
+    .fade {
+      animation: fadeUp 0.2s ease both;
+    }
+    @keyframes fadeUp {
+      from { opacity: 0; transform: translateY(5px); }
+      to   { opacity: 1; transform: translateY(0); }
+    }
+
+    .blink { animation: blink 1.8s infinite; }
+    @keyframes blink {
+      0%, 100% { opacity: 1; }
+      50%       { opacity: 0.2; }
+    }
+
+    /* ── layout ── */
+    #app {
+      display: flex;
+      flex-direction: column;
+      min-height: 100vh;
+      max-width: 440px;
+      margin: 0 auto;
+    }
+
+    /* ── overlay ── */
+    .overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(0,0,0,0.9);
+      z-index: 100;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      backdrop-filter: blur(2px);
+    }
+
+    /* ── stat card ── */
+    .stat-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 13px 12px 11px;
+    }
+    .stat-label {
+      font-size: 8px;
+      letter-spacing: 2.5px;
+      color: var(--dim);
+      margin-bottom: 6px;
+    }
+    .stat-value {
+      font-family: 'Syne', sans-serif;
+      font-weight: 800;
+    }
+
+    /* ── dot grid ── */
+    .dot-grid {
+      display: grid;
+      grid-template-columns: repeat(10, 1fr);
+      gap: 4px;
+    }
+  </style>
+</head>
+<body>
+<div id="app"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script>
+const { useState, useEffect, useRef } = React;
+
+const STORAGE_KEY = "axel_workflow_tracker_v2";
+const C = {
+  bg:"#080808", surface:"#0f0f0f", surface2:"#141414",
+  border:"#1e1e1e", border2:"#262626",
+  text:"#e0dbd2", dim:"#3a3a3a", dim2:"#555",
+  accent:"#c8f060", accentBg:"#0d1608", accentBd:"#1e3010",
+  blue:"#6090f0"
+};
+
+function loadData() {
+  try { return JSON.parse(localStorage.getItem(STORAGE_KEY)) || { sessions: [] }; }
+  catch { return { sessions: [] }; }
+}
+function saveData(data) { localStorage.setItem(STORAGE_KEY, JSON.stringify(data)); }
+function formatTime(s) {
+  const h = Math.floor(s/3600), m = Math.floor((s%3600)/60), sec = s%60;
+  if (h > 0) return `${h}:${String(m).padStart(2,"0")}:${String(sec).padStart(2,"0")}`;
+  return `${String(m).padStart(2,"0")}:${String(sec).padStart(2,"0")}`;
+}
+function formatHours(s) { return s < 60 ? "0h" : `${(s/3600).toFixed(1)}h`; }
+function getDayKey(date = new Date()) { return date.toISOString().slice(0,10); }
+function getSessionType(iso) { return new Date(iso).getHours() < 14 ? "morning" : "evening"; }
+function getLast7()  { return Array.from({length:7},  (_,i) => { const d = new Date(); d.setDate(d.getDate()-(6-i));  return getDayKey(d); }); }
+function getLast30() { return Array.from({length:30}, (_,i) => { const d = new Date(); d.setDate(d.getDate()-(29-i)); return getDayKey(d); }); }
+
+function computeStreak(sessions) {
+  if (!sessions.length) return 0;
+  const days = new Set(sessions.map(s => s.day));
+  const today = getDayKey(), yest = getDayKey(new Date(Date.now()-86400000));
+  let start = days.has(today) ? today : days.has(yest) ? yest : null;
+  if (!start) return 0;
+  let streak = 0, cursor = new Date(start);
+  while (days.has(getDayKey(cursor))) { streak++; cursor.setDate(cursor.getDate()-1); }
+  return streak;
+}
+function computeLongest(sessions) {
+  if (!sessions.length) return 0;
+  const days = [...new Set(sessions.map(s => s.day))].sort();
+  let longest = 1, cur = 1;
+  for (let i = 1; i < days.length; i++) {
+    const diff = (new Date(days[i]) - new Date(days[i-1])) / 86400000;
+    if (diff === 1) { cur++; longest = Math.max(longest, cur); } else cur = 1;
+  }
+  return longest;
+}
+
+function generateExport(data) {
+  const sessions = data.sessions;
+  if (!sessions.length) return "No sessions logged yet.";
+  const last7 = getLast7();
+  const ws = sessions.filter(s => last7.includes(s.day));
+  const total = ws.reduce((a,s) => a+s.duration, 0);
+  const hit = ws.filter(s => s.hitIntention).length;
+  const streak = computeStreak(sessions);
+  const allNotes = ws.flatMap(s => s.notes.map(n => n.text));
+  let out = `WORKFLOW REVIEW — ${new Date().toLocaleDateString("en-US",{month:"long",day:"numeric",year:"numeric"})}\n`;
+  out += `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n`;
+  out += `OVERVIEW\nTotal time: ${formatHours(total)}\nSessions: ${ws.length}\nIntentions hit: ${hit}/${ws.length}\nCurrent streak: ${streak} day${streak!==1?"s":""}\n\n`;
+  out += `DAILY BREAKDOWN\n`;
+  last7.forEach(day => {
+    const ds = ws.filter(s => s.day === day);
+    const d = new Date(day+"T12:00:00");
+    const label = d.toLocaleDateString("en-US",{weekday:"short",month:"short",day:"numeric"});
+    if (!ds.length) { out += `${label}: no sessions\n`; }
+    else ds.forEach(s => {
+      out += `${label} [${s.type}]: ${formatHours(s.duration)} — "${s.intention}" ${s.hitIntention?"✓":"✗"}\n`;
+      s.notes.forEach(n => { out += `  → ${n.text}\n`; });
+    });
+  });
+  if (allNotes.length) { out += `\nNOTES THIS WEEK\n`; allNotes.forEach(n => { out += `• ${n}\n`; }); }
+  out += `\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`;
+  out += `PROMPT FOR AI:\nAnalyze my workflow data above. Tell me: (1) what patterns you notice in when I work and when I don't, (2) where my consistency breaks down, (3) one specific thing I should change next week. Be direct and specific.`;
+  return out;
+}
+
+/* ── StatCard ── */
+function StatCard({ label, value, large = false }) {
+  return React.createElement("div", { className: "stat-card" },
+    React.createElement("div", { className: "stat-label" }, label),
+    React.createElement("div", { className: "stat-value", style: { fontSize: large ? 22 : 18 } }, value)
+  );
+}
+
+/* ── Divider ── */
+function Divider() {
+  return React.createElement("div", { style: { height: 1, background: C.border } });
+}
+
+/* ── Main tracker ── */
+function Tracker() {
+  const [data, setData]             = useState(loadData);
+  const [view, setView]             = useState("today");
+  const [active, setActive]         = useState(null);
+  const [elapsed, setElapsed]       = useState(0);
+  const [intention, setIntention]   = useState("");
+  const [noteInput, setNoteInput]   = useState("");
+  const [notes, setNotes]           = useState([]);
+  const [showIntention, setShowIntention] = useState(false);
+  const [showExport, setShowExport] = useState(false);
+  const [copied, setCopied]         = useState(false);
+  const intervalRef = useRef(null);
+  const notesEnd    = useRef(null);
+
+  useEffect(() => {
+    if (active) {
+      intervalRef.current = setInterval(() => setElapsed(Math.floor((Date.now()-active.startTime)/1000)), 1000);
+    } else {
+      clearInterval(intervalRef.current);
+    }
+    return () => clearInterval(intervalRef.current);
+  }, [active]);
+
+  useEffect(() => {
+    notesEnd.current && notesEnd.current.scrollIntoView({ behavior: "smooth" });
+  }, [notes]);
+
+  function startSession() {
+    if (!intention.trim()) { setShowIntention(true); return; }
+    setActive({ startTime: Date.now(), intention: intention.trim() });
+    setElapsed(0); setNotes([]); setShowIntention(false);
+  }
+  function addNote() {
+    if (!noteInput.trim()) return;
+    setNotes(p => [...p, { text: noteInput.trim(), time: Date.now() }]);
+    setNoteInput("");
+  }
+  function endSession(hit) {
+    const s = {
+      id: Date.now(), startTime: active.startTime, endTime: Date.now(),
+      duration: elapsed, intention: active.intention, hitIntention: hit,
+      notes, type: getSessionType(new Date(active.startTime).toISOString()),
+      day: getDayKey()
+    };
+    const nd = { sessions: [...data.sessions, s] };
+    setData(nd); saveData(nd);
+    setActive(null); setElapsed(0); setIntention(""); setNotes([]);
+  }
+  function copyExport() {
+    navigator.clipboard.writeText(generateExport(data));
+    setCopied(true); setTimeout(() => setCopied(false), 2000);
+  }
+
+  /* ── derived ── */
+  const streak    = computeStreak(data.sessions);
+  const longest   = computeLongest(data.sessions);
+  const today     = getDayKey();
+  const todaySessions = data.sessions.filter(s => s.day === today);
+  const todayTotal    = todaySessions.reduce((a,s) => a+s.duration, 0);
+  const last7     = getLast7();
+  const weekStats = last7.map(day => {
+    const ds = data.sessions.filter(s => s.day === day);
+    return { day, morning: ds.find(s => s.type==="morning"), evening: ds.find(s => s.type==="evening"), total: ds.reduce((a,s) => a+s.duration, 0), count: ds.length };
+  });
+  const weekTotal  = weekStats.reduce((a,d) => a+d.total, 0);
+  const weekCount  = weekStats.reduce((a,d) => a+d.count, 0);
+  const fullDays   = weekStats.filter(d => d.morning && d.evening).length;
+  const totalAll   = data.sessions.reduce((a,s) => a+s.duration, 0);
+  const intentionRate = data.sessions.length
+    ? Math.round((data.sessions.filter(s => s.hitIntention).length / data.sessions.length) * 100)
+    : 0;
+  const dotData = getLast30().map(day => {
+    const ds   = data.sessions.filter(s => s.day === day);
+    const both = ds.some(s => s.type==="morning") && ds.some(s => s.type==="evening");
+    return { day, both, one: ds.length>0 && !both, isToday: day===today };
+  });
+  const patternMsg = (() => {
+    if (weekCount === 0) return "No sessions this week yet. Start your first one.";
+    if (fullDays >= 5)   return "Solid week — both sessions most days. Keep it going.";
+    if (fullDays >= 3)   return "Good foundation. Which days are you losing the evening session?";
+    if (weekCount >= 4)  return "Showing up but missing double sessions. What cuts evenings short?";
+    return "Light week. One session still builds the habit — anchor that first.";
+  })();
+
+  const e = React.createElement;
+
+  /* ── shared button styles ── */
+  const btnPrimary = { padding: "11px 0", borderRadius: 8, background: C.accent, color: C.bg, fontWeight: 500 };
+  const btnGhost   = { padding: "11px 0", borderRadius: 8, background: "transparent", color: C.dim2, border: `1px solid ${C.border2}` };
+  const btnGhostSm = { padding: "9px 14px", borderRadius: 8, background: "transparent", color: C.dim2, border: `1px solid ${C.border2}` };
+
+  /* ══════════════════════════════════
+     EXPORT MODAL
+  ══════════════════════════════════ */
+  const exportModal = showExport && e("div", { className: "overlay", onClick: () => setShowExport(false) },
+    e("div", {
+      className: "fade",
+      onClick: ev => ev.stopPropagation(),
+      style: {
+        background: "#0e0e0e",
+        border: `1px solid ${C.border2}`,
+        borderRadius: 14,
+        padding: 22,
+        width: "100%",
+        maxWidth: 480,
+        maxHeight: "80vh",
+        display: "flex",
+        flexDirection: "column",
+        gap: 14
+      }
+    },
+      e("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center" } },
+        e("div", null,
+          e("div", { style: { fontFamily: "'Syne',sans-serif", fontSize: 15, fontWeight: 900, letterSpacing: "-0.3px" } }, "WEEKLY EXPORT"),
+          e("div", { style: { fontSize: 9, color: C.dim, letterSpacing: "2px", marginTop: 3 } }, "PASTE INTO AI FOR REVIEW")
+        ),
+        e("button", {
+          onClick: () => setShowExport(false),
+          style: { color: C.dim2, fontSize: 17, background: "none", padding: "2px 6px", borderRadius: 6 }
+        }, "✕")
+      ),
+      e("textarea", {
+        readOnly: true,
+        value: generateExport(data),
+        style: {
+          flex: 1,
+          background: C.bg,
+          border: `1px solid ${C.border}`,
+          borderRadius: 8,
+          padding: "13px 14px",
+          fontSize: 11,
+          color: "#585858",
+          lineHeight: 1.75,
+          resize: "none",
+          minHeight: 220
+        }
+      }),
+      e("button", {
+        onClick: copyExport,
+        style: {
+          ...btnPrimary,
+          background: copied ? C.accentBg : C.accent,
+          color: copied ? C.accent : C.bg,
+          border: copied ? `1px solid ${C.accentBd}` : "none",
+          padding: 13
+        }
+      }, copied ? "✓  COPIED" : "COPY TO CLIPBOARD")
+    )
+  );
+
+  /* ══════════════════════════════════
+     HEADER
+  ══════════════════════════════════ */
+  const header = e("div", {
+    style: {
+      padding: "20px 20px 0",
+      display: "flex",
+      justifyContent: "space-between",
+      alignItems: "center"
+    }
+  },
+    e("div", null,
+      e("div", { style: { fontFamily: "'Syne',sans-serif", fontSize: 19, fontWeight: 900, letterSpacing: "-0.5px" } }, "FLOW"),
+      e("div", { style: { fontSize: 8, color: C.dim, letterSpacing: "3px", marginTop: 2 } }, "WORKFLOW TRACKER")
+    ),
+    e("div", { style: { display: "flex", gap: 8, alignItems: "center" } },
+      streak > 0 && e("div", {
+        style: {
+          background: streak >= 7 ? "#0f1a08" : "#111",
+          border: `1px solid ${streak >= 7 ? "#2a3810" : C.border}`,
+          borderRadius: 20,
+          padding: "4px 10px",
+          display: "flex",
+          alignItems: "center",
+          gap: 5
+        }
+      },
+        e("span", { style: { fontSize: 11 } }, "🔥"),
+        e("span", { style: { fontSize: 11, color: streak >= 7 ? C.accent : C.dim2, fontWeight: 500 } }, streak)
+      ),
+      e("div", {
+        style: {
+          display: "flex",
+          gap: 2,
+          background: C.surface,
+          borderRadius: 8,
+          padding: 3,
+          border: `1px solid ${C.border}`
+        }
+      },
+        ["today","week","all"].map(v =>
+          e("button", {
+            key: v,
+            onClick: () => setView(v),
+            style: {
+              padding: "5px 11px",
+              borderRadius: 6,
+              fontSize: 9,
+              letterSpacing: "1.5px",
+              background: view === v ? C.text : "transparent",
+              color: view === v ? C.bg : C.dim,
+              border: "none"
+            }
+          }, v)
+        )
+      )
+    )
+  );
+
+  /* ══════════════════════════════════
+     ACTIVE SESSION PANEL
+  ══════════════════════════════════ */
+  const activePanel = active && e("div", {
+    className: "fade",
+    style: {
+      background: C.accentBg,
+      border: `1px solid ${C.accentBd}`,
+      borderLeft: `3px solid ${C.accent}`,
+      borderRadius: 12,
+      padding: 16
+    }
+  },
+    /* header row */
+    e("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 14 } },
+      e("div", { style: { flex: 1, marginRight: 14 } },
+        e("div", { style: { display: "flex", alignItems: "center", gap: 6, marginBottom: 8 } },
+          e("div", {
+            className: "blink",
+            style: { width: 5, height: 5, background: C.accent, borderRadius: "50%" }
+          }),
+          e("span", { style: { fontSize: 9, color: "#4a7a4a", letterSpacing: "2px" } }, "LIVE")
+        ),
+        e("div", { style: { fontSize: 9, color: "#2e5a2e", marginBottom: 4 } }, "intention"),
+        e("div", { style: { fontSize: 13, color: C.accent, lineHeight: 1.45, fontStyle: "italic" } }, active.intention)
+      ),
+      e("div", {
+        style: {
+          fontFamily: "'Syne',sans-serif",
+          fontSize: 28,
+          fontWeight: 900,
+          color: C.accent,
+          letterSpacing: "-1.5px",
+          flexShrink: 0,
+          tabularNums: "true"
+        }
+      }, formatTime(elapsed))
+    ),
+
+    /* notes area */
+    e("div", {
+      style: {
+        background: "rgba(0,0,0,0.4)",
+        borderRadius: 8,
+        padding: "10px 12px",
+        marginBottom: 10,
+        minHeight: 60,
+        maxHeight: 108,
+        overflowY: "auto"
+      }
+    },
+      notes.length === 0
+        ? e("div", { style: { fontSize: 11, color: "#1e3a1e", fontStyle: "italic" } }, "drop notes as you work...")
+        : notes.map((n, i) =>
+            e("div", { key: i, style: { fontSize: 11, color: "#6a8a6a", marginBottom: 4, display: "flex", gap: 10 } },
+              e("span", { style: { color: "#2e4a2e", flexShrink: 0 } },
+                new Date(n.time).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" })
+              ),
+              e("span", null, n.text)
+            )
+          ),
+      e("div", { ref: notesEnd })
+    ),
+
+    /* note input */
+    e("div", { style: { display: "flex", gap: 6, marginBottom: 14 } },
+      e("input", {
+        value: noteInput,
+        onChange: ev => setNoteInput(ev.target.value),
+        onKeyDown: ev => ev.key === "Enter" && addNote(),
+        placeholder: "quick note… (enter)",
+        style: {
+          flex: 1,
+          background: "rgba(0,0,0,0.5)",
+          border: `1px solid ${C.accentBd}`,
+          borderRadius: 7,
+          padding: "8px 11px",
+          fontSize: 12,
+          color: C.text
+        }
+      }),
+      e("button", {
+        onClick: addNote,
+        style: {
+          background: "rgba(0,0,0,0.4)",
+          border: `1px solid ${C.accentBd}`,
+          borderRadius: 7,
+          padding: "8px 14px",
+          fontSize: 14,
+          color: "#4a7a4a"
+        }
+      }, "+")
+    ),
+
+    /* end question */
+    e("div", { style: { fontSize: 9, color: "#2e5a2e", letterSpacing: "1.5px", marginBottom: 9 } }, "HIT YOUR INTENTION?"),
+    e("div", { style: { display: "flex", gap: 8 } },
+      e("button", { onClick: () => endSession(true),  style: { ...btnPrimary, flex: 1 } }, "YES  ✓"),
+      e("button", { onClick: () => endSession(false), style: { ...btnGhost,   flex: 1, border: `1px solid ${C.accentBd}` } }, "NOT QUITE")
+    )
+  );
+
+  /* ══════════════════════════════════
+     START SESSION PANEL
+  ══════════════════════════════════ */
+  const startPanel = !active && view === "today" && e("div", {
+    className: "fade",
+    style: {
+      background: C.surface,
+      border: `1px solid ${C.border}`,
+      borderRadius: 12,
+      padding: 16
+    }
+  },
+    !showIntention
+      ? e("button", {
+          onClick: () => setShowIntention(true),
+          style: {
+            width: "100%",
+            padding: 14,
+            background: "transparent",
+            border: "1.5px dashed #1e1e1e",
+            borderRadius: 9,
+            color: "#2e2e2e",
+            fontSize: 11,
+            letterSpacing: "2px"
+          }
+        }, "+ START SESSION")
+      : e("div", { className: "fade" },
+          e("div", { style: { fontSize: 9, color: C.dim, letterSpacing: "2px", marginBottom: 10 } },
+            "ONE THING TO FINISH THIS SESSION"
+          ),
+          e("input", {
+            autoFocus: true,
+            value: intention,
+            onChange: ev => setIntention(ev.target.value),
+            onKeyDown: ev => ev.key === "Enter" && startSession(),
+            placeholder: "e.g. finish hero section…",
+            style: {
+              width: "100%",
+              background: C.bg,
+              border: `1px solid ${C.border2}`,
+              borderRadius: 7,
+              padding: "10px 12px",
+              fontSize: 13,
+              color: C.text,
+              marginBottom: 10
+            }
+          }),
+          e("div", { style: { display: "flex", gap: 8 } },
+            e("button", { onClick: startSession, style: { ...btnPrimary, flex: 1 } }, "START"),
+            e("button", {
+              onClick: () => { setShowIntention(false); setIntention(""); },
+              style: { ...btnGhostSm }
+            }, "✕")
+          )
+        )
+  );
+
+  /* ══════════════════════════════════
+     TODAY VIEW
+  ══════════════════════════════════ */
+  const todayView = view === "today" && e("div", { className: "fade", style: { display: "flex", flexDirection: "column", gap: 10 } },
+    e("div", { style: { display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 } },
+      e(StatCard, { label: "TODAY",  value: formatHours(todayTotal) }),
+      e(StatCard, { label: "STREAK", value: streak > 0 ? `${streak}d 🔥` : "—" }),
+      e(StatCard, { label: "BEST",   value: longest > 0 ? `${longest}d` : "—" })
+    ),
+
+    /* morning / evening slots */
+    e("div", { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 } },
+      ["morning","evening"].map(type => {
+        const s = todaySessions.find(x => x.type === type);
+        return e("div", {
+          key: type,
+          style: {
+            background: s ? "#0b1208" : C.surface,
+            border: `1px solid ${s ? "#1a2e14" : C.border}`,
+            borderRadius: 10,
+            padding: "13px 12px"
+          }
+        },
+          e("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 7 } },
+            e("span", { style: { fontSize: 8, color: s ? "#3a6030" : C.dim, letterSpacing: "2px" } }, type.toUpperCase()),
+            e("span", { style: { fontSize: 12, color: s ? C.accent : C.dim } }, s ? "✓" : "–")
+          ),
+          s
+            ? e("div", null,
+                e("div", { style: { fontFamily: "'Syne',sans-serif", fontSize: 20, fontWeight: 800, color: C.accent } }, formatHours(s.duration)),
+                e("div", { style: { fontSize: 10, color: "#2e5a2e", marginTop: 4, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, s.intention)
+              )
+            : e("div", { style: { fontSize: 10, color: C.dim, marginTop: 2 } },
+                type === "morning" ? "9:30 – 1:00" : "7:00 – 10:00"
+              )
+        );
+      })
+    ),
+
+    /* today log */
+    todaySessions.length > 0 && e("div", {
+      style: {
+        background: C.surface,
+        border: `1px solid ${C.border}`,
+        borderRadius: 10,
+        padding: "14px 14px 12px"
+      }
+    },
+      e("div", { style: { fontSize: 8, color: C.dim, letterSpacing: "2px", marginBottom: 13 } }, "TODAY'S LOG"),
+      todaySessions.map((s, i) =>
+        e("div", {
+          key: s.id,
+          style: {
+            marginBottom: i < todaySessions.length-1 ? 13 : 0,
+            paddingBottom: i < todaySessions.length-1 ? 13 : 0,
+            borderBottom: i < todaySessions.length-1 ? `1px solid ${C.border}` : "none"
+          }
+        },
+          e("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 } },
+            e("div", { style: { display: "flex", gap: 9, alignItems: "center" } },
+              e("span", { style: { fontSize: 9, color: C.dim2, letterSpacing: "1px" } }, s.type.toUpperCase()),
+              e("span", { style: { fontSize: 9, color: s.hitIntention ? "#4a7a3a" : "#6a3a3a" } }, s.hitIntention ? "✓ hit" : "✗ missed")
+            ),
+            e("span", { style: { fontSize: 11, color: C.dim2 } }, formatHours(s.duration))
+          ),
+          e("div", { style: { fontSize: 12, color: "#aaa", marginBottom: s.notes.length ? 6 : 0 } }, s.intention),
+          s.notes.map((n, ni) =>
+            e("div", { key: ni, style: { fontSize: 10, color: C.dim2, display: "flex", gap: 6, marginBottom: 2 } },
+              e("span", { style: { color: C.dim } }, "→"),
+              e("span", null, n.text)
+            )
+          )
+        )
+      )
+    ),
+
+    todaySessions.length === 0 && !active && e("div", {
+      style: { textAlign: "center", padding: "28px 0", color: C.dim, fontSize: 10, letterSpacing: "1.5px" }
+    }, "no sessions logged today")
+  );
+
+  /* ══════════════════════════════════
+     WEEK VIEW
+  ══════════════════════════════════ */
+  const weekView = view === "week" && e("div", { className: "fade", style: { display: "flex", flexDirection: "column", gap: 10 } },
+    e("div", { style: { display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 } },
+      e(StatCard, { label: "THIS WEEK",  value: formatHours(weekTotal) }),
+      e(StatCard, { label: "SESSIONS",   value: weekCount }),
+      e(StatCard, { label: "FULL DAYS",  value: `${fullDays}/7` })
+    ),
+
+    e("div", { style: { background: C.surface, border: `1px solid ${C.border}`, borderRadius: 10, padding: "15px 14px" } },
+      e("div", { style: { fontSize: 8, color: C.dim, letterSpacing: "2px", marginBottom: 14 } }, "LAST 7 DAYS"),
+      weekStats.map(({ day, morning, evening, total, count }) => {
+        const isToday = day === today;
+        const d = new Date(day+"T12:00:00");
+        const label = d.toLocaleDateString("en-US", { weekday: "short" });
+        const barW = weekTotal > 0 ? (total/weekTotal)*100 : 0;
+        return e("div", { key: day, style: { marginBottom: 10, opacity: count === 0 ? 0.22 : 1 } },
+          e("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 5 } },
+            e("div", { style: { display: "flex", gap: 10, alignItems: "center" } },
+              e("span", { style: { fontSize: 11, color: isToday ? C.accent : C.dim2, width: 27, fontWeight: 500 } }, label),
+              e("div", { style: { display: "flex", gap: 3 } },
+                e("div", { style: { width: 7, height: 7, borderRadius: 2, background: morning ? C.accent : "#1a1a1a" } }),
+                e("div", { style: { width: 7, height: 7, borderRadius: 2, background: evening ? C.blue  : "#1a1a1a" } })
+              )
+            ),
+            e("span", { style: { fontSize: 11, color: C.dim } }, count > 0 ? formatHours(total) : "—")
+          ),
+          count > 0 && e("div", { style: { height: 2, background: "#181818", borderRadius: 1 } },
+            e("div", { style: { height: "100%", width: `${barW}%`, background: morning && evening ? C.accent : "#2a2a2a", borderRadius: 1, transition: "width 0.4s ease" } })
+          )
+        );
+      }),
+      e("div", { style: { display: "flex", gap: 14, marginTop: 11, paddingTop: 11, borderTop: `1px solid ${C.border}` } },
+        [[C.accent,"morning"],[C.blue,"evening"]].map(([color, label]) =>
+          e("div", { key: label, style: { display: "flex", gap: 5, alignItems: "center" } },
+            e("div", { style: { width: 7, height: 7, borderRadius: 2, background: color } }),
+            e("span", { style: { fontSize: 9, color: C.dim } }, label)
+          )
+        )
+      )
+    ),
+
+    e("div", { style: { background: C.surface, border: `1px solid ${C.border}`, borderRadius: 10, padding: "14px" } },
+      e("div", { style: { fontSize: 8, color: C.dim, letterSpacing: "2px", marginBottom: 8 } }, "PATTERN"),
+      e("div", { style: { fontSize: 12, color: C.dim2, lineHeight: 1.75 } }, patternMsg)
+    ),
+
+    e("button", {
+      onClick: () => setShowExport(true),
+      style: {
+        padding: 12,
+        background: C.surface,
+        border: `1px solid ${C.border}`,
+        borderRadius: 10,
+        fontSize: 10,
+        color: C.dim2,
+        letterSpacing: "2px"
+      }
+    }, "↗  EXPORT WEEK FOR AI REVIEW")
+  );
+
+  /* ══════════════════════════════════
+     ALL-TIME VIEW
+  ══════════════════════════════════ */
+  const allView = view === "all" && e("div", { className: "fade", style: { display: "flex", flexDirection: "column", gap: 10 } },
+    e("div", { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 } },
+      e(StatCard, { label: "TOTAL TIME",      value: formatHours(totalAll),    large: true }),
+      e(StatCard, { label: "ALL SESSIONS",    value: data.sessions.length,     large: true }),
+      e(StatCard, { label: "INTENTION RATE",  value: `${intentionRate}%`,      large: true }),
+      e(StatCard, { label: "BEST STREAK",     value: `${longest}d`,            large: true })
+    ),
+
+    e("div", { style: { background: C.surface, border: `1px solid ${C.border}`, borderRadius: 10, padding: "15px 14px" } },
+      e("div", { style: { fontSize: 8, color: C.dim, letterSpacing: "2px", marginBottom: 14 } }, "LAST 30 DAYS"),
+      e("div", { className: "dot-grid" },
+        dotData.map(({ day, both, one, isToday }) =>
+          e("div", {
+            key: day,
+            title: day,
+            style: {
+              aspectRatio: "1",
+              borderRadius: 3,
+              background: both ? C.accent : one ? "#1a3010" : "#141414",
+              border: `1px solid ${isToday ? "#444" : "transparent"}`
+            }
+          })
+        )
+      ),
+      e("div", { style: { display: "flex", gap: 14, marginTop: 12 } },
+        [[C.accent,"both sessions"],["#1a3010","one session"],["#141414","none"]].map(([bg, label]) =>
+          e("div", { key: label, style: { display: "flex", gap: 5, alignItems: "center" } },
+            e("div", { style: { width: 8, height: 8, borderRadius: 2, background: bg } }),
+            e("span", { style: { fontSize: 9, color: C.dim } }, label)
+          )
+        )
+      )
+    ),
+
+    e("button", {
+      onClick: () => setShowExport(true),
+      style: {
+        padding: 12,
+        background: C.surface,
+        border: `1px solid ${C.border}`,
+        borderRadius: 10,
+        fontSize: 10,
+        color: C.dim2,
+        letterSpacing: "2px"
+      }
+    }, "↗  EXPORT WEEK FOR AI REVIEW")
+  );
+
+  /* ══════════════════════════════════
+     ROOT
+  ══════════════════════════════════ */
+  return e("div", { style: { display: "flex", flexDirection: "column", minHeight: "100vh" } },
+    exportModal,
+    header,
+    e("div", {
+      style: {
+        flex: 1,
+        padding: "16px 20px 28px",
+        display: "flex",
+        flexDirection: "column",
+        gap: 10
+      }
+    },
+      activePanel,
+      startPanel,
+      todayView,
+      weekView,
+      allView
+    )
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("app")).render(React.createElement(Tracker));
+</script>
+</body>
+</html>
